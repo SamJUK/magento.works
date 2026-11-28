@@ -184,7 +184,8 @@ type burst struct {
 	poolID   string
 	binary   string
 	planned  int // servers the plan makes
-	// budget is max_burst_cost in cents, or no limit once -yes went past it.
+	// budget is the cost limit in cents: max_burst_cost, or a higher one once
+	// -yes went past it.
 	budget int64
 	// capReason is why the budget tripped: it stays tripped for the sweep.
 	capReason string
@@ -193,12 +194,18 @@ type burst struct {
 	fail     context.CancelCauseFunc
 	capacity *capacity
 
-	mu       sync.Mutex
-	workers  map[string]*burstWorker
-	pending  int // creates not yet returned
-	bills    []*bill
-	creating sync.WaitGroup
-	running  sync.WaitGroup
+	mu      sync.Mutex
+	workers map[string]*burstWorker
+	pending int // creates not yet returned
+	// waiting counts the runs queued; topUp makes workers for them.
+	waiting      func() int
+	toppingUp    bool
+	toppedUp     time.Time
+	failedTopUps int // in a row, with no other worker left
+	duds         int // servers in a row destroyed before they were proven
+	bills        []*bill
+	creating     sync.WaitGroup
+	running      sync.WaitGroup
 
 	// undeleted are servers a delete failed on; trim retries them.
 	undeleted map[string]*pool.Worker
@@ -224,6 +231,7 @@ type burstWorker struct {
 	stop    context.CancelFunc
 	stopped chan struct{}
 	ready   bool
+	judged  bool // seen deployed and healthy, or counted as a dud
 }
 
 var (
@@ -252,7 +260,8 @@ func (b *burst) alive() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	// A create adds its worker before it counts as returned.
-	return b.workers == nil || b.pending > 0 || len(b.workers) > 0 // nil: not started yet
+	return b.workers == nil || b.pending > 0 || len(b.workers) > 0 || b.toppingUp ||
+		b.waiting != nil && b.canTopUp() // nil: not started yet
 }
 
 func (b *burst) start(ctx context.Context, n int) {
@@ -260,17 +269,103 @@ func (b *burst) start(ctx context.Context, n int) {
 	b.workers, b.pending = map[string]*burstWorker{}, n
 	b.mu.Unlock()
 	for range n {
-		b.creating.Go(func() {
-			defer func() {
-				b.mu.Lock()
-				b.pending--
-				b.mu.Unlock()
-			}()
-			if err := b.create(ctx); err != nil {
-				b.log.Printf("cloud worker: %v", err)
-			}
-		})
+		b.creating.Go(func() { b.launch(ctx) })
 	}
+}
+
+// launch makes one worker, which pending already counts, and says whether it did.
+func (b *burst) launch(ctx context.Context) bool {
+	err := b.create(ctx)
+	b.mu.Lock()
+	b.pending--
+	b.mu.Unlock()
+	if err != nil {
+		b.log.Printf("cloud worker: %v", err)
+	}
+	return err == nil
+}
+
+// topUp makes up the planned workers while runs wait, one create at a time,
+// as a create may bill an hour even when it finds no room. A round stops at
+// the first failure, and the next waits topUpEvery.
+func (b *burst) topUp(ctx context.Context) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.toppingUp || b.waiting == nil || time.Since(b.toppedUp) < topUpEvery || !b.canTopUp() {
+		return
+	}
+	b.toppingUp = true
+	b.creating.Go(func() {
+		failed := false
+		for !failed && b.wantMore(ctx) {
+			failed = !b.launch(ctx)
+		}
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		b.toppingUp = false
+		if failed {
+			b.backOff("")
+		}
+	})
+}
+
+// wantMore counts another create as pending if the budget allows it and
+// the waiting runs would fill it on their own, busy workers aside.
+func (b *burst) wantMore(ctx context.Context) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	waiting := b.waiting()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.canTopUp() || time.Since(b.toppedUp) < topUpEvery || len(b.workers)+b.pending >= min(b.planned, (waiting+b.slots-1)/b.slots) {
+		return false
+	}
+	b.pending++
+	return true
+}
+
+// canTopUp says whether topUp may still make a worker; b.mu is held.
+func (b *burst) canTopUp() bool {
+	hours, next := b.billed()
+	return b.capReason == "" && b.failedTopUps < maxFailedTopUps && b.duds < maxDuds && b.cents(hours+next+1) <= b.budget
+}
+
+// backOff holds topUp for topUpEvery after a worker failed to be made or
+// to get ready; b.mu is held. Failures only count towards ending the sweep
+// while no worker but the failed one is left.
+func (b *burst) backOff(failed string) {
+	b.toppedUp = time.Now()
+	for name := range b.workers {
+		if name != failed {
+			b.failedTopUps = 0
+			return
+		}
+	}
+	b.failedTopUps++
+}
+
+// dud counts a server that was paid for and never proven; b.mu is held.
+func (b *burst) dud(bw *burstWorker) {
+	if !bw.judged {
+		bw.judged = true
+		b.duds++
+	}
+}
+
+// stuck says why the burst stopped making workers, if failures were why.
+func (b *burst) stuck() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	switch {
+	case b.capReason != "":
+		return " (" + b.capReason + ")"
+	case b.duds >= maxDuds:
+		return fmt.Sprintf(" (the last %d servers made never became healthy)", b.duds)
+	case b.failedTopUps >= maxFailedTopUps:
+		return fmt.Sprintf(" (%d tries in a row to make one failed)", b.failedTopUps)
+	}
+	return ""
 }
 
 func (b *burst) create(ctx context.Context) error {
@@ -354,6 +449,10 @@ func (b *burst) serve(ctx, wctx context.Context, name string, bw *burstWorker) {
 	if err == nil {
 		b.fleet.AddWorker(bw.w.Token, name)
 		bw.ready = true
+		b.failedTopUps = 0
+	} else if wctx.Err() == nil {
+		b.backOff(name)
+		b.dud(bw)
 	}
 	b.mu.Unlock()
 	if err != nil {
@@ -366,6 +465,10 @@ func (b *burst) serve(ctx, wctx context.Context, name string, bw *burstWorker) {
 	b.fleet.Connect(wctx, name, bw.w)
 	// connect only ends early when the tunnel gave up.
 	if wctx.Err() == nil && b.take(name) != nil {
+		b.mu.Lock()
+		b.backOff(name)
+		b.dud(bw)
+		b.mu.Unlock()
 		b.log.Printf("%s: no tunnel; destroying it", name)
 		b.delete(context.WithoutCancel(ctx), name, bw.w)
 	}
@@ -586,7 +689,7 @@ func (b *burst) overBudget() string {
 	if b.cents(hours+next) <= b.budget {
 		return ""
 	}
-	return fmt.Sprintf("max_burst_cost (%s) reached, about %s billed", euros(b.budget), euros(b.cents(hours)))
+	return fmt.Sprintf("cost limit (%s) reached, about %s billed", euros(b.budget), euros(b.cents(hours)))
 }
 
 // unwell says why, if a worker has gone too long without deploying or being healthy.
@@ -607,7 +710,7 @@ func (b *burst) anotherTry() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if billed, _ := b.billed(); b.capReason == "" && b.cents(billed+1) > b.budget {
-		return "another try could pass max_burst_cost"
+		return "another try could pass the cost limit"
 	}
 	return b.capReason
 }
@@ -679,6 +782,9 @@ func (b *burst) classify() verdict {
 			v.unwell[name] = why
 		default:
 			v.healthy = append(v.healthy, name)
+			if !bw.judged && b.fleet.Undeployed(name) == 0 && b.fleet.Sick(name) == 0 {
+				bw.judged, b.duds = true, 0
+			}
 		}
 	}
 	return v
@@ -705,6 +811,12 @@ func (b *burst) trim(ctx context.Context, waiting int, finished func() bool) {
 	// Not fenced while busy: it may recover, and can't claim while sick.
 	for name, why := range v.unwell {
 		if b.unwell(name) != "" && b.fleet.Drain(name) {
+			b.mu.Lock()
+			if bw := b.workers[name]; bw != nil {
+				b.backOff(name)
+				b.dud(bw)
+			}
+			b.mu.Unlock()
 			b.log.Printf("%s: %s", name, why)
 			gone = append(gone, name)
 		}
@@ -725,7 +837,7 @@ func (b *burst) trim(ctx context.Context, waiting int, finished func() bool) {
 	b.destroyAll(ctx, gone)
 	// Asked again: the deletes take a while, and the sweep may have ended.
 	if !b.capacity.left() && !finished() {
-		b.fail(errors.New("no cloud worker left and nothing else to run on; the queue resumes where it stopped"))
+		b.fail(fmt.Errorf("no cloud worker left%s and nothing else to run on; the queue resumes where it stopped", b.stuck()))
 	}
 }
 
@@ -947,22 +1059,31 @@ func (b *burst) plan(ctx context.Context, asked, runs int, hourly float64, where
 	if b.deadline > 0 {
 		life = b.deadline
 	}
-	b.log.Printf("burst: %d %s for %d runs, about %s; %s if every one ran as long as it can", n, where, runs, euros(cost),
-		euros(b.cents(int64(n)*int64(math.Ceil(life.Hours())))))
+	ceiling := b.cents(int64(n) * int64(math.Ceil(life.Hours())))
+	b.log.Printf("burst: %d %s for %d runs, about %s; %s if every one ran as long as it can", n, where, runs, euros(cost), euros(ceiling))
 	b.budget = int64(math.Round(b.cfg.MaxBurstCost * 100))
 	if cost > b.budget {
 		if !yes {
 			return fmt.Errorf("that is over max_burst_cost (%s); -yes goes ahead", euros(b.budget))
 		}
-		// Past it by choice: max_age is the limit.
-		b.budget = math.MaxInt64
+		// Past it by choice, but replacements still need a limit. The spare
+		// hour each is for creates that bill and make no worker.
+		b.budget = max(cost, ceiling) + b.cents(int64(n))
+		b.log.Printf("burst: stops at %s", euros(b.budget))
 	}
 	b.planned = n
 	return nil
 }
 
 const (
-	trimEvery = 30 * time.Second
+	trimEvery  = 30 * time.Second
+	topUpEvery = 10 * time.Minute
+	// maxFailedTopUps is how many failures in a row, about three hours of
+	// them, end a sweep that has no worker left.
+	maxFailedTopUps = 18
+	// maxDuds is how many servers in a row may be paid for and never become
+	// healthy before the burst stops making more.
+	maxDuds = 3
 	// endWait bounds the teardown that follows a sweep.
 	endWait = 10 * time.Minute
 )
@@ -970,6 +1091,9 @@ const (
 // run makes the burst's servers for the fleet, and returns what destroys them.
 func (b *burst) run(ctx context.Context, f *fleet, src *queue.Local, fail context.CancelCauseFunc) (end func()) {
 	b.fleet, b.fail = f, fail
+	b.mu.Lock()
+	b.waiting = func() int { return src.Counts()["queued"] }
+	b.mu.Unlock()
 	b.start(ctx, b.planned)
 	trimmed := make(chan struct{})
 	go func() {
@@ -978,7 +1102,8 @@ func (b *burst) run(ctx context.Context, f *fleet, src *queue.Local, fail contex
 			select {
 			case <-ctx.Done():
 			case <-time.After(trimEvery):
-				b.trim(ctx, src.Counts()["queued"], src.Done)
+				b.topUp(ctx)
+				b.trim(ctx, b.waiting(), src.Done)
 			}
 		}
 	}()
