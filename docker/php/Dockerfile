@@ -23,10 +23,9 @@ RUN --mount=type=cache,target=/var/cache/apk \
 # Install PHP extensions (changes with PHP version)
 ARG PHP_EXTENSIONS="bcmath gd intl opcache pcntl pdo_mysql soap sockets xsl zip ftp"
 RUN --mount=type=cache,target=/var/cache/apk \
-    PHP_VER="$(echo ${PHP_VERSION} | tr -d '.')" \
-    && PHP_EXTS= && for ext in $PHP_EXTENSIONS; do \
-        # OPCache is bundled and enabled by default as of PHP 8.5+
-        [[ "$ext" == "opcache" && "$PHP_VER" -ge "850" ]] && continue; \
+    PHP_EXTS= && for ext in $PHP_EXTENSIONS; do \
+        # The PHP 8 base images load OPcache already; 7.4's does not.
+        [[ "$ext" == "opcache" ]] && php -m | grep -qx 'Zend OPcache' && continue; \
         PHP_EXTS="${PHP_EXTS} ${ext}"; \
     done \
     && apk add --no-cache --update --virtual build-deps \
@@ -48,6 +47,7 @@ RUN --mount=type=cache,target=/var/cache/apk \
     && rm -rf /tmp/* /var/cache/apk/*
 
 COPY custom.ini /usr/local/etc/php/conf.d/
+RUN php -r 'exit(ini_get("opcache.enable") ? 0 : 1);' || { echo "OPcache is not enabled" >&2; exit 1; }
 
 #
 # Helper Tools
