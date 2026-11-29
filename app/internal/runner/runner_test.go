@@ -908,6 +908,17 @@ func TestClassifyStepFailure(t *testing.T) {
 			},
 		},
 		{
+			name:     "typed bulk endpoint after a Composer plugin copy warning",
+			stepName: "smoke",
+			log:      "warning: copy(/var/www/html/var/composer-plugin_tmp.ahblhh/vendor): failed to open stream: No such file or directory\nFatal error: Uncaught Elasticsearch\\Common\\Exceptions\\BadRequest400Exception: {\"error\":\"no handler found for uri [/magento2_product_1_v1/document/_bulk] and method [POST]\"}",
+			want: &result.Failure{
+				Category:    "compatibility",
+				Code:        "search_mapping_types_removed",
+				Summary:     "This release indexes through mapping-type endpoints that the search engine has removed, so installs succeed but saving a product fails.",
+				LikelyFlaky: false,
+			},
+		},
+		{
 			name:     "order success redirected to cart",
 			stepName: "playwright",
 			log:      "[2/3] [chromium] › tests/checkout.spec.ts:30:7 › Checkout › guest can place an order\nTimeoutError: page.waitForURL: Timeout 30000ms exceeded.\n  navigated to \"http://localhost:35293/checkout/cart/\"",
