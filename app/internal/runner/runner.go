@@ -203,6 +203,13 @@ func classifyStepFailureForCombination(c matrix.Combination, stepName, log strin
 			Summary:     "GLOB_BRACE is undefined on Alpine/musl PHP < 8.5; the musl-glob-brace patch did not apply.",
 			LikelyFlaky: false,
 		}
+	case stepName == "smoke" && strings.Contains(text, "no handler found for uri") && strings.Contains(text, "/_bulk"):
+		return &result.Failure{
+			Category:    "compatibility",
+			Code:        "search_mapping_types_removed",
+			Summary:     "This release indexes through mapping-type endpoints that the search engine has removed, so installs succeed but saving a product fails.",
+			LikelyFlaky: false,
+		}
 	case (stepName == "install" || stepName == "smoke") && (strings.Contains(text, "could not scan for classes inside") &&
 		strings.Contains(text, "does not appear to be a file nor a folder") ||
 		strings.Contains(text, "failed to open stream: no such file or directory") ||
@@ -227,13 +234,6 @@ func classifyStepFailureForCombination(c matrix.Combination, stepName, log strin
 			Category:    "compatibility",
 			Code:        "stomp_unsupported",
 			Summary:     "This release has no STOMP support (Magento_Stomp), so it cannot use ActiveMQ Artemis.",
-			LikelyFlaky: false,
-		}
-	case stepName == "smoke" && strings.Contains(text, "no handler found for uri") && strings.Contains(text, "/_bulk"):
-		return &result.Failure{
-			Category:    "compatibility",
-			Code:        "search_mapping_types_removed",
-			Summary:     "This release indexes through mapping-type endpoints that the search engine has removed, so installs succeed but saving a product fails.",
 			LikelyFlaky: false,
 		}
 	case stepName == "install" && strings.Contains(text, "no alive nodes found in your cluster"):

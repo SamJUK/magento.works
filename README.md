@@ -127,7 +127,8 @@ A `-compose-dir` of your own builds its own images as before.
 ### Cloud bursts
 
 `queue -cloud hetzner:N` rents up to N Hetzner servers for the sweep, sets each up as a worker as it comes up, and destroys them once they are no longer needed: an idle one as soon as nothing is waiting (keeping one until the sweep ends, for late retries), any past `max_age` once its runs finish, an idle one unhealthy for 10 minutes, or not yet heard from as healthy 10 minutes after its deploy, one whose deploy hasn't succeeded in 90 minutes, every one once `max_burst_cost` is spent (below), and all of them when the sweep stops, Ctrl+C included.
-With no cloud worker left or coming, and no local slots or named workers, the sweep stops; running it again resumes it with a new burst.
+While runs wait, it makes up the servers it couldn't create or has destroyed early, asking for one at a time, no more than the waiting runs fill and within `max_burst_cost`. After a create fails, or a new server fails to get ready or loses its tunnel, it waits 10 minutes before asking again. A sweep with no worker left keeps waiting for room, and stops after 18 such failures in a row (counted per server). Three servers in a row that are paid for but never become healthy stop the top-ups for the rest of the sweep, which then ends once its last worker goes.
+With no cloud worker left or coming (top-ups included), and no local slots or named workers, the sweep stops; running it again resumes it with a new burst.
 It needs `HCLOUD_TOKEN` and `pool.yml` beside the inventory:
 
 ```yaml
@@ -147,8 +148,8 @@ Hetzner sometimes accepts a create and only then finds no room; that server is d
 Types must be x86: burst workers have only been tried on it.
 Every create the burst asks for counts as billed by the started hour, until its server's delete is confirmed or the provider refused it, including a server destroyed for having no room and one whose create went unanswered.
 A worker only tries again while another hour keeps that under `max_burst_cost`. Workers failing at once can still pass it, by two server-hours each at most: their first server, which nothing checks, and one more try.
-A worker that gets no room anywhere is not replaced: the burst carries on with the rest.
-Once the hours billed so far, plus the next hour of any server within 5 minutes of it, would pass `max_burst_cost`, every worker gets no more work and is destroyed once its runs finish, and one still setting up is destroyed instead of joining; with `-yes` over the estimate, only `max_age` limits it.
+A worker that gets no room anywhere is asked for again later, as above, while the burst carries on with the rest.
+Once the hours billed so far, plus the next hour of any server within 5 minutes of it, would pass `max_burst_cost`, every worker gets no more work and is destroyed once its runs finish, and one still setting up is destroyed instead of joining; with `-yes` over the estimate, the limit is instead the larger of the estimate and the cost of every planned server running to `max_age` (on AWS, an hour past it), plus one spare hour each, and the queue prints it before creating anything.
 Before creating anything the queue prints the estimate: each worker billed in whole hours, at Hetzner's gross price for the server and its IPv4 address, as if every one ran to the end.
 Each server gets a host key made on this machine and pinned before it exists, and cloud-init installs Docker, the `m2test` user with only the pool key, and the sshd settings above, and drops bridged container traffic to the metadata service (a host-network container still reaches it).
 Each pool gets a random ID (in `pool-id` beside `pool.yml`), so two machines sharing a project never touch each other's servers.

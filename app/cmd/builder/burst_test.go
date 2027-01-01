@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -257,6 +258,18 @@ func (ff *fakeFleet) Undeployed(name string) time.Duration {
 type noTunnel struct{ *fakeFleet }
 
 func (noTunnel) Connect(context.Context, string, *pool.Worker) {}
+
+// flakyTunnel is a fleet whose tunnels give up at once while down is set.
+type flakyTunnel struct {
+	*fakeFleet
+	down atomic.Bool
+}
+
+func (f *flakyTunnel) Connect(ctx context.Context, name string, w *pool.Worker) {
+	if !f.down.Load() {
+		f.fakeFleet.Connect(ctx, name, w)
+	}
+}
 
 // admitCheck fails the test if a worker is admitted without the burst's lock held.
 type admitCheck struct {
@@ -1383,6 +1396,268 @@ func TestBurstMovesOnWhenTheCreateActionFindsNoRoom(t *testing.T) {
 	}
 }
 
+func topUpBurst(t *testing.T, prov *fakeCloud, planned, waiting int) *burst {
+	return topUpBurstOn(t, prov, &fakeHost{}, planned, waiting)
+}
+
+func topUpBurstOn(t *testing.T, prov *fakeCloud, host *fakeHost, planned, waiting int) *burst {
+	b, _ := testBurst(t, prov, host)
+	b.spec.Type, b.spec.Locations, b.planned = "cx33", []string{"fsn1"}, planned
+	b.workers = map[string]*burstWorker{}
+	b.waiting = func() int { return waiting }
+	t.Cleanup(func() { b.end(context.Background()) })
+	return b
+}
+
+func (f *fakeCloud) creates() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.specs)
+}
+
+func TestTopUpMakesUpWorkersOnceThereIsRoom(t *testing.T) {
+	prov := &fakeCloud{refuse: map[string]bool{"cx33/fsn1": true}}
+	b := topUpBurst(t, prov, 3, 15)
+	ctx := context.Background()
+
+	// No room: one create, then none until topUpEvery is up.
+	b.topUp(ctx)
+	b.creating.Wait()
+	b.topUp(ctx)
+	b.creating.Wait()
+	if prov.creates() != 1 || prov.count() != 0 || b.failedTopUps != 1 {
+		t.Fatalf("creates %d, servers %d, failed rounds %d; want 1, 0, 1", prov.creates(), prov.count(), b.failedTopUps)
+	}
+	if !b.alive() {
+		t.Fatal("no worker while it can still top up ends the sweep")
+	}
+
+	// Room again: made one after another, up to the plan.
+	prov.mu.Lock()
+	prov.refuse = nil
+	prov.mu.Unlock()
+	b.toppedUp = time.Time{}
+	b.topUp(ctx)
+	b.creating.Wait()
+	waitFor(t, "ready workers", func() bool { return b.readyCount() == 3 })
+	b.topUp(ctx)
+	b.creating.Wait()
+	if prov.creates() != 4 || prov.count() != 3 || b.failedTopUps != 0 {
+		t.Fatalf("creates %d, servers %d, failed rounds %d; want 4, 3, 0", prov.creates(), prov.count(), b.failedTopUps)
+	}
+}
+
+func TestTopUpStopsARoundAtTheFirstFailure(t *testing.T) {
+	prov := &fakeCloud{}
+	b := topUpBurst(t, prov, 4, 20)
+	prov.onCreate = func(cloud.Spec) {
+		if len(prov.specs) == 1 {
+			prov.refuse = map[string]bool{"cx33/fsn1": true}
+		}
+	}
+	b.topUp(context.Background())
+	b.creating.Wait()
+	if prov.creates() != 2 || prov.count() != 1 {
+		t.Fatalf("creates %d, servers %d; want 2 and 1", prov.creates(), prov.count())
+	}
+}
+
+func TestTopUpMakesNoMoreThanTheWaitingRunsFill(t *testing.T) {
+	prov := &fakeCloud{}
+	b := topUpBurst(t, prov, 4, 6) // 5 slots each
+	b.topUp(context.Background())
+	b.creating.Wait()
+	if prov.count() != 2 {
+		t.Fatalf("made %d servers for 6 runs on 5 slots; want 2", prov.count())
+	}
+}
+
+func TestTopUpKeepsToTheBudget(t *testing.T) {
+	prov := &fakeCloud{}
+	b := topUpBurst(t, prov, 4, 20)
+	b.hourly, b.budget = 1, 200 // two server-hours
+	b.topUp(context.Background())
+	b.creating.Wait()
+	if prov.count() != 2 {
+		t.Fatalf("made %d servers on a budget of two server-hours", prov.count())
+	}
+
+	prov = &fakeCloud{}
+	b = topUpBurst(t, prov, 2, 0)
+	b.topUp(context.Background())
+	b.creating.Wait()
+	b.mu.Lock()
+	b.capReason = "max_burst_cost reached"
+	b.waiting = func() int { return 10 }
+	b.mu.Unlock()
+	b.topUp(context.Background())
+	b.creating.Wait()
+	if prov.count() != 0 || b.alive() {
+		t.Fatalf("made %d servers with no runs waiting or no budget, alive %v", prov.count(), b.alive())
+	}
+}
+
+func TestTopUpGivesUpOnlyWithNoWorkerLeft(t *testing.T) {
+	prov := &fakeCloud{}
+	b := topUpBurst(t, prov, 2, 10)
+	b.failedTopUps = maxFailedTopUps
+	if b.alive() {
+		t.Fatal("still alive with no worker after every round failed")
+	}
+
+	// With a worker left it keeps asking, and losing that one starts the count afresh.
+	b.failedTopUps = 0
+	b.mu.Lock()
+	b.pending = 1
+	b.mu.Unlock()
+	b.launch(context.Background())
+	waitFor(t, "ready worker", func() bool { return b.readyCount() == 1 })
+	prov.mu.Lock()
+	prov.refuse = map[string]bool{"cx33/fsn1": true}
+	prov.mu.Unlock()
+	for range maxFailedTopUps + 1 {
+		b.toppedUp = time.Time{}
+		b.topUp(context.Background())
+		b.creating.Wait()
+	}
+	if prov.creates() != maxFailedTopUps+2 {
+		t.Fatalf("%d creates; want the first and %d refused", prov.creates(), maxFailedTopUps+1)
+	}
+	b.destroy(context.Background(), workerNames(b)[0])
+	if !b.alive() {
+		t.Fatal("losing the last worker ends the sweep without asking for room again")
+	}
+}
+
+func TestTopUpStopsPayingForServersThatNeverWork(t *testing.T) {
+	for name, tc := range map[string]struct {
+		setupErr error
+		tunnel   bool
+	}{"setup fails": {errors.New("setup failed"), true}, "no tunnel": {nil, false}} {
+		t.Run(name, func(t *testing.T) {
+			prov := &fakeCloud{}
+			host := &fakeHost{}
+			b := topUpBurstOn(t, prov, host, 2, 10)
+			tunnels := &flakyTunnel{fakeFleet: b.fleet.(*fakeFleet)}
+			b.fleet = tunnels
+			b.pending = 1
+			b.launch(context.Background())
+			waitFor(t, "ready worker", func() bool { return b.readyCount() == 1 })
+			b.trim(context.Background(), 10, notDone)
+			host.setupErr = tc.setupErr
+			tunnels.down.Store(!tc.tunnel)
+			for range maxDuds + 3 {
+				b.mu.Lock()
+				b.toppedUp = time.Time{}
+				b.mu.Unlock()
+				b.topUp(context.Background())
+				b.creating.Wait()
+				waitFor(t, "failed servers gone", func() bool { b.mu.Lock(); defer b.mu.Unlock(); return len(b.workers) == 1 })
+			}
+			if n := prov.creates(); n < 1+maxDuds || n > 2+maxDuds || b.readyCount() != 1 {
+				t.Fatalf("%d creates, %d ready; want the healthy worker kept and about %d replacements", n, b.readyCount(), maxDuds)
+			}
+		})
+	}
+}
+
+func TestTopUpLeavesRoomForTheNextHourOfRunningWorkers(t *testing.T) {
+	for age, want := range map[time.Duration]int{57 * time.Minute: 1, 10 * time.Minute: 2} {
+		b, _, prov := readyBurst(t, 1)
+		b.planned, b.hourly, b.budget = 2, 1, 200
+		b.waiting = func() int { return 10 }
+		b.bills[0].created = time.Now().Add(-age)
+		b.topUp(context.Background())
+		b.creating.Wait()
+		b.trim(context.Background(), 10, notDone)
+		if prov.creates() != want || b.capReason != "" {
+			t.Errorf("worker aged %s: %d creates, cap %q; want %d and none", age, prov.creates(), b.capReason, want)
+		}
+	}
+}
+
+func TestReplacingAgedWorkersStopsAtTheYesCeiling(t *testing.T) {
+	prov := &fakeCloud{}
+	b := topUpBurst(t, prov, 1, 20)
+	b.cfg.MaxWorkers, b.cfg.MaxBurstCost, b.cfg.MinutesPerRun, b.cfg.MaxAge = 1, 1, 24, 2*time.Hour
+	if err := b.plan(context.Background(), 1, 20, 1, "cx", true); err != nil {
+		t.Fatal(err)
+	}
+	for range 5 {
+		b.topUp(context.Background())
+		b.creating.Wait()
+		waitFor(t, "settled", func() bool { b.mu.Lock(); defer b.mu.Unlock(); return b.pending == 0 })
+		for _, name := range workerNames(b) {
+			b.destroy(context.Background(), name)
+		}
+	}
+	if prov.creates() != 3 {
+		t.Fatalf("%d one-hour servers; want 3, two hours of max_age and one spare", prov.creates())
+	}
+}
+
+func TestYesLimitLetsWorkersReachMaxAge(t *testing.T) {
+	for extra, tripped := range map[int]bool{0: false, 1: false, 3: true} {
+		b, _, _ := readyBurst(t, 2)
+		b.cfg.MaxWorkers, b.cfg.MaxBurstCost, b.cfg.MinutesPerRun, b.cfg.MaxAge = 2, 1, 1, 8*time.Hour
+		b.prov = &fakeCloud{}
+		if err := b.plan(context.Background(), 2, 2000, 1, "cx", true); err != nil {
+			t.Fatal(err)
+		}
+		b.budget = min(b.budget, b.cents(2*9)) // the ceiling, not the longer estimate
+		start := time.Now().Add(-6*time.Hour - 56*time.Minute)
+		for _, bl := range b.bills {
+			bl.created = start
+		}
+		for range extra {
+			b.bills = append(b.bills, &bill{created: start, gone: start.Add(time.Minute)})
+		}
+		if got := b.overBudget() != ""; got != tripped {
+			t.Errorf("%d extra billed hours an hour before max_age: limit reached %v, want %v", extra, got, tripped)
+		}
+	}
+}
+
+func TestADudCountsOnce(t *testing.T) {
+	b, _, _ := readyBurst(t, 1)
+	bw := b.workers[workerNames(b)[0]]
+	b.dud(bw)
+	b.dud(bw)
+	if b.duds != 1 {
+		t.Fatalf("one server counted as %d duds", b.duds)
+	}
+}
+
+func TestTopUpBacksOffFromWorkersThatNeverGetReady(t *testing.T) {
+	prov := &fakeCloud{}
+	b := topUpBurstOn(t, prov, &fakeHost{setupErr: errors.New("setup failed")}, 3, 15)
+	b.topUp(context.Background())
+	b.creating.Wait()
+	waitFor(t, "failed worker gone", func() bool { b.mu.Lock(); defer b.mu.Unlock(); return len(b.workers) == 0 && b.failedTopUps > 0 })
+	b.topUp(context.Background())
+	b.creating.Wait()
+	if n := prov.creates(); n > 3 {
+		t.Fatalf("%d creates; a worker that failed setup should hold top-ups off", n)
+	}
+}
+
+func TestTrimKeepsASweepTopUpCanStillServe(t *testing.T) {
+	b, ff, prov := readyBurst(t, 1)
+	b.waiting = func() int { return 1 }
+	for _, bw := range b.workers {
+		bw.w.Cloud.Created = time.Now().Add(-2 * time.Hour)
+	}
+	b.trim(context.Background(), 1, notDone)
+	if prov.count() != 0 || ff.failure() != nil {
+		t.Fatalf("servers %d, sweep ended with %v", prov.count(), ff.failure())
+	}
+	b.failedTopUps = maxFailedTopUps
+	b.trim(context.Background(), 1, notDone)
+	if ff.failure() == nil {
+		t.Fatal("sweep kept with no worker and every top-up failed")
+	}
+}
+
 func TestBurstTriesTheNextTypeWhenNoLocationHasRoom(t *testing.T) {
 	// cx33 made then full in fsn1 and refused in nbg1; cpx32 refused in fsn1.
 	prov := &fakeCloud{refuse: map[string]bool{"cx33/nbg1": true, "cpx32/fsn1": true}, full: map[string]bool{"cx33/fsn1": true}}
@@ -1551,7 +1826,7 @@ func TestPlanRefusesALeftoverServerOrTheCost(t *testing.T) {
 		b.cfg.MaxWorkers, b.cfg.MaxBurstCost, b.cfg.MinutesPerRun = 4, 1, 30
 		return b, b.plan(context.Background(), 4, 20, 0.5, "cx", yes)
 	}
-	if b, err := plan(&fakeCloud{}, true); err != nil || b.planned != 4 || b.budget != math.MaxInt64 {
+	if b, err := plan(&fakeCloud{}, true); err != nil || b.planned != 4 || b.budget != 400 {
 		t.Fatalf("control: -yes over the cap: %v, %d servers, budget %v", err, b.planned, b.budget)
 	}
 	if _, err := plan(&fakeCloud{}, false); err == nil || !strings.Contains(err.Error(), "max_burst_cost") {
